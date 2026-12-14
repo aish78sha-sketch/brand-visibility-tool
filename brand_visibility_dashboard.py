@@ -122,16 +122,18 @@ def call_llm(provider, api_key, model, prompt, use_search=False, system=None):
     raise last_err
 
 
-def generate_queries(provider, api_key, model, brands, n):
+def generate_queries(provider, api_key, model, brands, n, market="", category=""):
     names = ", ".join(b["name"] for b in brands)
     websites = ", ".join(f'{b["name"]} ({b["site"]})' for b in brands if b["site"])
     prompt = f"""Brands in the same market: {names}. {websites}
-Infer the product category and target customers these brands compete in.
-Write {n} realistic NON-BRANDED search queries a potential customer would type into
-an AI assistant when looking for a solution in this category (e.g. "best X for Y",
-"how to choose X", "X alternatives for small teams", comparisons, use-case queries).
-Rules: never include any of these brand names or their domains. Vary intent
-(discovery, comparison, problem-led, pricing, features).
+Target market/country: {market or 'global'}. Category focus: {category or 'infer it from the brands'}.
+Write {n} realistic NON-BRANDED shopping/discovery queries a customer in that market would
+type into an AI assistant right before choosing a brand in this category. Favour queries that
+make the assistant name several brands, such as "best <product> brands in {market or 'my country'}",
+"top 10 <product> for <need/skin/budget>", "<product> brands worth buying under <price>",
+"which <product> brand should I choose for <need>".
+Rules: never include any of these brand names or their domains. Be specific (product type,
+need, budget), not vague. Vary the products/needs across the queries.
 Return ONLY a JSON array of {n} strings, no prose, no markdown fences."""
     raw = call_llm(provider, api_key, model, prompt)
     raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.M).strip()
@@ -141,11 +143,11 @@ Return ONLY a JSON array of {n} strings, no prose, no markdown fences."""
 
 
 def run_query(args):
-    provider, api_key, model, query, use_search = args
+    provider, api_key, model, query, use_search, market = args
     try:
         return query, call_llm(
             provider, api_key, model, query, use_search,
-            system="Answer like a helpful AI search assistant. Recommend specific products/brands by name where relevant.",
+            system=f"You are an AI shopping/search assistant. The user is in {market or 'an unspecified country'}. Answer concisely and ALWAYS recommend at least 6 specific brands by name that are sold in that market, with one line on each.",
         )
     except Exception as e:  # keep the run alive if one query fails
         return query, f"[ERROR] {e}"
@@ -156,6 +158,8 @@ def run_query(args):
 # ----------------------------------------------------------------------------
 def aliases_for(brand):
     al = {brand["name"].strip()}
+    if brand["name"].lower().startswith("the "):
+        al.add(brand["name"][4:].strip())
     if brand["site"]:
         domain = re.sub(r"^https?://(www\.)?", "", brand["site"].strip()).split("/")[0]
         al.add(domain)
@@ -217,11 +221,14 @@ with st.sidebar:
     if provider == "Groq (free)":
         st.caption("Groq has no web search, so answers come from the model's own knowledge.")
     use_search = st.toggle("Enable web search (AI-search behaviour)", value=True)
-    n_queries = st.slider("Number of queries", 5, 30, 20)
+    n_queries = 10  # balance between speed and reliability
+    st.caption("Runs 10 non-branded queries.")
 
     st.header("🏷️ Brands")
     brand_in = st.text_input("Your brand", placeholder="Acme")
     brand_site = st.text_input("Brand website", placeholder="acme.com")
+    category_in = st.text_input("Category focus (optional)", placeholder="skincare, haircare")
+    market_in = st.text_input("Target market / country", value="India")
     comp_in = st.text_area(
         "Competitors (one per line: Name | website)",
         placeholder="Globex | globex.com\nInitech | initech.com\nHooli | hooli.com",
@@ -246,9 +253,9 @@ if run:
     try:
         with st.status("Running analysis…", expanded=True) as status:
             st.write("🧠 Generating non-branded queries…")
-            queries = generate_queries(provider, api_key, model, brands, n_queries)
+            queries = generate_queries(provider, api_key, model, brands, n_queries, market_in.strip(), category_in.strip())
             st.write(f"🔎 Running {len(queries)} queries on {provider}…")
-            jobs = [(provider, api_key, model, q, use_search) for q in queries]
+            jobs = [(provider, api_key, model, q, use_search, market_in.strip()) for q in queries]
             with ThreadPoolExecutor(max_workers=2 if "free" in provider else 5) as ex:
                 results = list(ex.map(run_query, jobs))
             st.write("📈 Counting mentions…")
@@ -278,7 +285,8 @@ if "df" in st.session_state:
     )
     summary["Visibility %"] = (summary["Queries mentioning"] / total_q * 100).round(1)
     tot = summary["Total mentions"].sum()
-    summary["Share of voice %"] = (summary["Total mentions"] / tot * 100).round(1) if tot else 0
+    summary["Share of Model %"] = (summary["Total mentions"] / tot * 100).round(1) if tot else 0.0
+    summary = summary[["Brand", "Share of Model %", "Total mentions", "Visibility %", "Queries mentioning", "Avg. position"]]
 
     # Filter
     selected = st.multiselect("Brands shown", names, default=names)
@@ -290,27 +298,28 @@ if "df" in st.session_state:
     c1, c2, c3, c4 = st.columns(4)
     with c1: kpi("Your mentions", int(me["Total mentions"]), f"across {total_q} queries", True)
     with c2: kpi("Visibility", f'{me["Visibility %"]}%', "queries where you appear", True)
-    with c3: kpi("Share of voice", f'{me["Share of voice %"]}%', "of all brand mentions", True)
+    with c3: kpi("Share of Model", f'{me["Share of Model %"]}%', "of all brand mentions", True)
     with c4: kpi("Rank", f"#{rank}", f"of {len(names)} brands", True)
 
     st.write("")
     left, right = st.columns([3, 2])
     with left:
         fig = px.bar(
-            sview, x="Brand", y="Total mentions", color="Brand",
-            color_discrete_map=colors, text="Total mentions",
-            title="Total mentions by brand",
+            sview, x="Brand", y="Share of Model %", color="Brand",
+            color_discrete_map=colors, text=sview["Share of Model %"].map(lambda v: f"{v}%"),
+            title="Share of Model: % of all brand mentions",
         )
         fig.update_traces(textposition="outside", marker_cornerradius=8)
         fig.update_layout(showlegend=False, height=380, plot_bgcolor="rgba(0,0,0,0)",
-                          paper_bgcolor="rgba(0,0,0,0)", yaxis_title=None, xaxis_title=None)
+                          paper_bgcolor="rgba(0,0,0,0)", yaxis_title=None, xaxis_title=None,
+                          yaxis_ticksuffix="%")
         st.plotly_chart(fig, use_container_width=True)
     with right:
         fig = go.Figure(go.Pie(
             labels=sview["Brand"], values=sview["Total mentions"], hole=0.6,
             marker=dict(colors=[colors[b] for b in sview["Brand"]]),
         ))
-        fig.update_layout(title="Share of voice", height=380, paper_bgcolor="rgba(0,0,0,0)")
+        fig.update_layout(title="Share of Model (% of all mentions)", height=380, paper_bgcolor="rgba(0,0,0,0)")
         st.plotly_chart(fig, use_container_width=True)
 
     l2, r2 = st.columns(2)
