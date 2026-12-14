@@ -3,3 +3,4 @@ anthropic
 openai
 plotly
 pandas
+google-genai

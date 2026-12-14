@@ -46,8 +46,30 @@ st.markdown(
 # ----------------------------------------------------------------------------
 # LLM layer (swap providers here)
 # ----------------------------------------------------------------------------
-def call_llm(provider, api_key, model, prompt, use_search=False, system=None):
+def _call_llm(provider, api_key, model, prompt, use_search=False, system=None):
     """Returns plain text from the chosen LLM. Optionally enables its web search tool."""
+    if provider == "Google Gemini (free)":
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+        config = types.GenerateContentConfig(
+            system_instruction=system,
+            tools=[types.Tool(google_search=types.GoogleSearch())] if use_search else None,
+        )
+        resp = client.models.generate_content(model=model, contents=prompt, config=config)
+        return resp.text or ""
+
+    if provider == "Groq (free)":
+        from openai import OpenAI  # Groq uses an OpenAI-compatible API
+
+        client = OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
+        msgs = ([{"role": "system", "content": system}] if system else []) + [
+            {"role": "user", "content": prompt}
+        ]
+        resp = client.chat.completions.create(model=model, messages=msgs)
+        return resp.choices[0].message.content or ""
+
     if provider == "Anthropic":
         import anthropic
 
@@ -77,6 +99,27 @@ def call_llm(provider, api_key, model, prompt, use_search=False, system=None):
         return resp.output_text
 
     raise ValueError("Unsupported provider")
+
+
+def call_llm(provider, api_key, model, prompt, use_search=False, system=None):
+    """Wrapper: retries when a free tier rate-limits us, and falls back to no-search if search isn't allowed."""
+    import time
+
+    searching = use_search
+    last_err = None
+    for attempt in range(4):
+        try:
+            return _call_llm(provider, api_key, model, prompt, searching, system)
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            if searching and ("grounding" in msg or "search" in msg or "quota" in msg):
+                searching = False  # free plan may not allow search; try without it
+            elif "429" in msg or "rate" in msg or "resource_exhausted" in msg:
+                time.sleep(8 * (attempt + 1))  # wait, then retry
+            else:
+                break
+    raise last_err
 
 
 def generate_queries(provider, api_key, model, brands, n):
@@ -162,9 +205,17 @@ st.markdown(
 
 with st.sidebar:
     st.header("⚙️ LLM settings")
-    provider = st.selectbox("Provider", ["Anthropic", "OpenAI"])
+    provider = st.selectbox("Provider", ["Google Gemini (free)", "Groq (free)", "Anthropic", "OpenAI"])
     api_key = st.text_input("API key", type="password")
-    model = st.text_input("Model", "claude-sonnet-5-5" if provider == "Anthropic" else "gpt-4o")
+    default_models = {
+        "Google Gemini (free)": "gemini-2.5-flash-lite",
+        "Groq (free)": "llama-3.3-70b-versatile",
+        "Anthropic": "claude-sonnet-5-5",
+        "OpenAI": "gpt-4o",
+    }
+    model = st.text_input("Model", default_models[provider])
+    if provider == "Groq (free)":
+        st.caption("Groq has no web search, so answers come from the model's own knowledge.")
     use_search = st.toggle("Enable web search (AI-search behaviour)", value=True)
     n_queries = st.slider("Number of queries", 5, 30, 20)
 
@@ -198,7 +249,7 @@ if run:
             queries = generate_queries(provider, api_key, model, brands, n_queries)
             st.write(f"🔎 Running {len(queries)} queries on {provider}…")
             jobs = [(provider, api_key, model, q, use_search) for q in queries]
-            with ThreadPoolExecutor(max_workers=5) as ex:
+            with ThreadPoolExecutor(max_workers=2 if "free" in provider else 5) as ex:
                 results = list(ex.map(run_query, jobs))
             st.write("📈 Counting mentions…")
             st.session_state["df"] = analyse(results, brands)
