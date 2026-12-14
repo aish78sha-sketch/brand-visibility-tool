@@ -1,7 +1,7 @@
 """
 LLM Brand Visibility Dashboard
 ------------------------------
-Enter a brand + 3-4 competitors. An LLM generates 20 NON-branded queries for the
+Enter a brand + 3-4 competitors. An LLM generates 10 NON-branded queries for the
 category, each query is run against an LLM with web search, and the app counts how
 often each brand is mentioned.
 
@@ -46,6 +46,9 @@ st.markdown(
 # ----------------------------------------------------------------------------
 # LLM layer (swap providers here)
 # ----------------------------------------------------------------------------
+SRC_MARK = "\n\n[[SOURCES]]\n"
+
+
 def _call_llm(provider, api_key, model, prompt, use_search=False, system=None):
     """Returns plain text from the chosen LLM. Optionally enables its web search tool."""
     if provider == "Google Gemini (free)":
@@ -69,6 +72,21 @@ def _call_llm(provider, api_key, model, prompt, use_search=False, system=None):
         ]
         resp = client.chat.completions.create(model=model, messages=msgs)
         return resp.choices[0].message.content or ""
+
+    if provider == "Perplexity":
+        from openai import OpenAI  # Perplexity uses an OpenAI-compatible API; it always searches the live web
+
+        client = OpenAI(api_key=api_key, base_url="https://api.perplexity.ai")
+        msgs = ([{"role": "system", "content": system}] if system else []) + [
+            {"role": "user", "content": prompt}
+        ]
+        resp = client.chat.completions.create(model=model, messages=msgs)
+        text = resp.choices[0].message.content or ""
+        extra = getattr(resp, "model_extra", None) or {}
+        cites = getattr(resp, "citations", None) or extra.get("citations") or []
+        if cites:
+            text += SRC_MARK + "\n".join(cites)
+        return text
 
     if provider == "Anthropic":
         import anthropic
@@ -172,22 +190,118 @@ def count_mentions(text, brand):
     return len(matches), (matches[0].start() if matches else None)
 
 
+def split_sources(answer):
+    if SRC_MARK in answer:
+        text, src = answer.split(SRC_MARK, 1)
+        return text, [u.strip() for u in src.splitlines() if u.strip()]
+    return answer, []
+
+
 def analyse(results, brands):
     rows = []
     for q, answer in results:
+        text, sources = split_sources(answer)
         first_pos = {}
         row = {"Query": q}
         for b in brands:
-            c, pos = count_mentions(answer, b)
+            c, pos = count_mentions(text, b)
             row[b["name"]] = c
             if pos is not None:
                 first_pos[b["name"]] = pos
         order = sorted(first_pos, key=first_pos.get)
         for b in brands:
             row[f'{b["name"]}__rank'] = order.index(b["name"]) + 1 if b["name"] in order else None
-        row["Answer"] = answer
+        row["Answer"] = text
+        row["Sources"] = "\n".join(sources)
         rows.append(row)
     return pd.DataFrame(rows)
+
+
+def query_status(r, names):
+    """Returns (icon, verdict text, list of brands that beat you) for one query."""
+    me = names[0]
+    seen = sorted((int(r[f"{n}__rank"]), n) for n in names if pd.notna(r[f"{n}__rank"]))
+    if r[me] > 0:
+        my_rank = int(r[f"{me}__rank"])
+        ahead = [n for rk, n in seen if n != me and rk < my_rank]
+        text = f"Mentioned (position {my_rank})"
+        text += f", behind {', '.join(ahead)}" if ahead else ", you lead"
+        return "✅", text, ahead
+    others = [n for _, n in seen]
+    text = "Not mentioned"
+    text += f", beaten by {', '.join(others)}" if others else ", no tracked brand appeared"
+    return "❌", text, others
+
+
+def competitor_diagnostics(df, names):
+    me, rows = names[0], []
+    for c in names[1:]:
+        missing_win = int(((df[me] == 0) & (df[c] > 0)).sum())
+        ahead = int(((df[me] > 0) & (df[c] > 0) & (df[f"{c}__rank"] < df[f"{me}__rank"])).sum())
+        rows.append({"Competitor": c, "Appears where you are missing": missing_win,
+                     "Ranks ahead of you": ahead, "Queries beating you": missing_win + ahead})
+    return pd.DataFrame(rows).sort_values("Queries beating you", ascending=False)
+
+
+def cited_domains(df):
+    from collections import Counter
+    from urllib.parse import urlparse
+
+    cnt = Counter()
+    for block in df["Sources"].fillna(""):
+        for u in block.splitlines():
+            host = urlparse(u).netloc.replace("www.", "")
+            if host:
+                cnt[host] += 1
+    return cnt.most_common(8)
+
+
+def fallback_fixes(df, names):
+    me = names[0]
+    vis = (df[me] > 0).mean() * 100
+    top = competitor_diagnostics(df, names).iloc[0]["Competitor"] if len(names) > 1 else "competitors"
+    fixes = [{
+        "priority": "High" if vis < 50 else "Medium",
+        "issue": f"{me} appears in only {vis:.0f}% of non-branded queries",
+        "evidence": f"{top} shows up most often where {me} is missing.",
+        "action": "Get listed in the third-party pages AI assistants quote: 'best of' lists, review sites, marketplaces, forums and comparison articles.",
+    }]
+    return fixes
+
+
+def generate_fixes(provider, api_key, model, df, names, market, category):
+    me = names[0]
+    try:
+        lines, missed = [], []
+        for _, r in df.iterrows():
+            icon, status, _ = query_status(r, names)
+            lines.append(f"- {r['Query']} => {status}")
+            if r[me] == 0 and len(missed) < 4:
+                missed.append(f"Q: {r['Query']}\nA (excerpt): {r['Answer'][:400]}")
+        doms = ", ".join(f"{d} ({n})" for d, n in cited_domains(df)) or "not available"
+        vis = (df[me] > 0).mean() * 100
+        prompt = f"""You are an expert in AI-search visibility (GEO). Brand: {me}. Competitors: {', '.join(names[1:])}.
+Market: {market or 'global'}. Category: {category or 'infer from brands'}.
+We ran {len(df)} non-branded queries on an AI assistant. {me} appeared in {vis:.0f}% of them.
+
+Per-query results:
+{chr(10).join(lines)}
+
+Most cited source domains: {doms}
+
+Excerpts of answers where {me} was missing:
+{chr(10).join(missed) or 'none'}
+
+Write 5 specific, prioritised fixes to improve {me}'s visibility. Use the data above as evidence
+(name the competitors and queries). Actions must be concrete (e.g. which type of pages/sites to get
+listed on, what content to publish, what claims or product attributes to make clear).
+Return ONLY a JSON array of objects with keys: priority (High/Medium/Low), issue, evidence, action."""
+        raw = call_llm(provider, api_key, model, prompt)
+        raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.M).strip()
+        data = json.loads(re.search(r"\[.*\]", raw, flags=re.S).group(0))
+        return [d for d in data if isinstance(d, dict)][:6]
+    except Exception:
+        return fallback_fixes(df, names)
 
 
 def kpi(label, value, sub="", you=False):
@@ -209,15 +323,18 @@ st.markdown(
 
 with st.sidebar:
     st.header("⚙️ LLM settings")
-    provider = st.selectbox("Provider", ["Google Gemini (free)", "Groq (free)", "Anthropic", "OpenAI"])
+    provider = st.selectbox("Provider", ["Google Gemini (free)", "Groq (free)", "Perplexity", "Anthropic", "OpenAI"])
     api_key = st.text_input("API key", type="password")
     default_models = {
         "Google Gemini (free)": "gemini-3.5-flash-lite",
         "Groq (free)": "llama-3.3-70b-versatile",
+        "Perplexity": "sonar",
         "Anthropic": "claude-sonnet-5-5",
         "OpenAI": "gpt-4o",
     }
     model = st.text_input("Model", default_models[provider])
+    if provider == "Perplexity":
+        st.caption("Perplexity always searches the live web (the search toggle is ignored). Its API is paid, but small credit is enough.")
     if provider == "Groq (free)":
         st.caption("Groq has no web search, so answers come from the model's own knowledge.")
     use_search = st.toggle("Enable web search (AI-search behaviour)", value=True)
@@ -259,8 +376,14 @@ if run:
             with ThreadPoolExecutor(max_workers=2 if "free" in provider else 5) as ex:
                 results = list(ex.map(run_query, jobs))
             st.write("📈 Counting mentions…")
-            st.session_state["df"] = analyse(results, brands)
+            df_new = analyse(results, brands)
+            st.session_state["df"] = df_new
             st.session_state["brands"] = brands
+            st.write("🛠️ Building fix recommendations…")
+            st.session_state["fixes"] = generate_fixes(
+                provider, api_key, model, df_new, [b["name"] for b in brands],
+                market_in.strip(), category_in.strip(),
+            )
             status.update(label="Done ✅", state="complete")
     except Exception as e:
         st.error(f"Something went wrong: {e}")
@@ -341,6 +464,49 @@ if "df" in st.session_state:
         fig.update_layout(height=340, paper_bgcolor="rgba(0,0,0,0)", coloraxis_showscale=False)
         st.plotly_chart(fig, use_container_width=True)
 
+    errs = int(df["Answer"].str.startswith("[ERROR]").sum())
+    if errs:
+        st.warning(f"{errs} of {total_q} queries failed (often rate limits on free plans). Re-run for a fuller result.")
+
+    # ---------------- Who beats you ----------------
+    st.subheader("🥊 Who beats you")
+    diag = competitor_diagnostics(df, names)
+    d1, d2 = st.columns([3, 2])
+    with d1:
+        fig = go.Figure()
+        fig.add_bar(x=diag["Competitor"], y=diag["Appears where you are missing"],
+                    name="Appears where you are missing", marker_color="#E17055")
+        fig.add_bar(x=diag["Competitor"], y=diag["Ranks ahead of you"],
+                    name="Ranks ahead of you", marker_color="#FDCB6E")
+        fig.update_layout(barmode="stack", height=320, plot_bgcolor="rgba(0,0,0,0)",
+                          paper_bgcolor="rgba(0,0,0,0)", title="Queries where each competitor beats you",
+                          legend=dict(orientation="h", y=-0.2))
+        st.plotly_chart(fig, use_container_width=True)
+    with d2:
+        st.dataframe(diag, use_container_width=True, hide_index=True)
+        doms = cited_domains(df)
+        if doms:
+            st.caption("Most cited sources: " + ", ".join(f"{d} ({n})" for d, n in doms))
+
+    # ---------------- What to fix ----------------
+    st.subheader("🛠️ What to fix")
+    fixes = st.session_state.get("fixes") or []
+    icons = {"high": "🔴", "medium": "🟠", "low": "🟢"}
+    for i, f in enumerate(fixes, 1):
+        pr = str(f.get("priority", "Medium"))
+        with st.container(border=True):
+            st.markdown(f"**{icons.get(pr.lower(), '🟠')} {pr} · {i}. {f.get('issue', '')}**")
+            st.markdown(f"*Evidence:* {f.get('evidence', '')}")
+            st.markdown(f"*Action:* {f.get('action', '')}")
+
+    # ---------------- Query-by-query verdict ----------------
+    st.subheader("Query-by-query verdict")
+    verdict = []
+    for _, r in df.iterrows():
+        icon, text, _b = query_status(r, names)
+        verdict.append({"": icon, "Query": r["Query"], "Verdict": text})
+    st.dataframe(pd.DataFrame(verdict), use_container_width=True, hide_index=True)
+
     st.subheader("Scorecard")
     st.dataframe(
         sview.style.format({"Avg. position": "{:.2f}"}, na_rep="–"),
@@ -353,8 +519,12 @@ if "df" in st.session_state:
     for _, r in view.iterrows():
         badges = " · ".join(f"**{n}**: {int(r[n])}" for n in selected)
         with st.expander(f'{r["Query"]}'):
+            icon, text, _b = query_status(r, names)
+            st.markdown(f"**{icon} {text}**")
             st.caption(badges)
             st.markdown(r["Answer"])
+            if r.get("Sources"):
+                st.caption("Sources: " + " · ".join(r["Sources"].splitlines()[:6]))
 
     export = df.drop(columns=[c for c in df.columns if c.endswith("__rank")])
     st.download_button("⬇️ Download results (CSV)", export.to_csv(index=False), "brand_visibility.csv", "text/csv")
