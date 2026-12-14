@@ -208,7 +208,7 @@ with st.sidebar:
     provider = st.selectbox("Provider", ["Google Gemini (free)", "Groq (free)", "Anthropic", "OpenAI"])
     api_key = st.text_input("API key", type="password")
     default_models = {
-        "Google Gemini (free)": "gemini-2.5-flash-lite",
+        "Google Gemini (free)": "gemini-3.5-flash-lite",
         "Groq (free)": "llama-3.3-70b-versatile",
         "Anthropic": "claude-sonnet-5-5",
         "OpenAI": "gpt-4o",
